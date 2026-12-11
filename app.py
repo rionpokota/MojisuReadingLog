@@ -440,7 +440,7 @@ with tab_dash:
 with tab_bw:
     st.subheader("📖 BOOK☆WALKER 作品情報の取得と記録")
     st.caption(
-        "BOOK☆WALKERの作品詳細ページURLを入力すると、書誌情報と総ページ数を自動取得し、推定文字数を計算してスプレッドシートへ送信します。"
+        "BOOK☆WALKERの作品詳細ページURLを入力すると書誌情報と総ページ数を自動取得します。1冊丸ごとでも、途中までのページ区間（例: 1〜45ページ）でも記録できます。"
     )
 
     bw_url = st.text_input(
@@ -452,19 +452,21 @@ with tab_bw:
     with col_fetch1:
         fetch_clicked = st.button("🔍 情報を取得", use_container_width=True)
 
-    # URLが入力され、取得ボタンが押されたか、新しいURLが貼られたときに取得
     if bw_url and (fetch_clicked or st.session_state.get("last_bw_url") != bw_url):
         if "bookwalker.jp" not in bw_url:
             st.warning("BOOK☆WALKER (`bookwalker.jp`) のURLを入力してください。")
         else:
             with st.spinner("BOOK☆WALKERから書誌情報を取得しています..."):
                 try:
-                    st.session_state["bw_data"] = fetch_bookwalker_info(bw_url)
+                    fetched = fetch_bookwalker_info(bw_url)
+                    st.session_state["bw_data"] = fetched
                     st.session_state["last_bw_url"] = bw_url
+                    # 新しい作品を取得したら開始1〜終了(総ページ数)にリセット
+                    st.session_state["bw_start_page"] = 1
+                    st.session_state["bw_end_page"] = max(1, int(fetched["pages"] or 250))
                 except Exception as e:
                     st.error(f"ページの取得に失敗しました: {e}")
 
-    # 手入力モード用フォールバック初期化
     if "bw_data" not in st.session_state:
         st.session_state["bw_data"] = {
             "workTitle": "",
@@ -475,92 +477,125 @@ with tab_bw:
         }
 
     bw_data = st.session_state["bw_data"]
+    total_book_pages = max(1, int(bw_data.get("pages") or 250))
 
-    with st.form("bw_record_form"):
-        c1, c2 = st.columns(2)
-        with c1:
-            in_title = st.text_input("作品名（巻数含む）", value=bw_data["workTitle"])
-            in_author = st.text_input("作者名", value=bw_data["author"])
-            in_genre = st.text_input("ジャンル / レーベル", value=bw_data["genre"])
-            in_note = st.text_input("タイトル列メモ（任意）", value="")
+    c1, c2 = st.columns(2)
+    with c1:
+        in_title = st.text_input("作品名（巻数含む）", value=bw_data["workTitle"])
+        in_author = st.text_input("作者名", value=bw_data["author"])
+        in_genre = st.text_input("ジャンル / レーベル", value=bw_data["genre"])
+        in_note = st.text_input(
+            "タイトル列メモ（空欄なら「〇P〜〇P（全〇P中）」を自動入力）",
+            value="",
+        )
 
-        with c2:
-            in_pages = st.number_input(
-                "総ページ数",
+    with c2:
+        p_col1, p_col2, p_col3 = st.columns(3)
+        with p_col1:
+            start_page = st.number_input(
+                "開始ページ",
                 min_value=1,
                 max_value=5000,
-                value=max(1, int(bw_data["pages"] or 250)),
+                value=st.session_state.get("bw_start_page", 1),
                 step=1,
             )
-            preset_label = st.selectbox(
-                "書籍タイプ（1ページあたりの換算目安）",
-                options=[
-                    "ライトノベル（420字 / ページ）",
-                    "一般文芸・文庫（500字 / ページ）",
-                    "新書・ビジネス書（550字 / ページ）",
-                    "コミック（80字 / ページ）",
-                    "カスタム（下の数値を使用）",
-                ],
-            )
-            preset_map = {
-                "ライトノベル（420字 / ページ）": 420,
-                "一般文芸・文庫（500字 / ページ）": 500,
-                "新書・ビジネス書（550字 / ページ）": 550,
-                "コミック（80字 / ページ）": 80,
-                "カスタム（下の数値を使用）": 420,
-            }
-            custom_cpp = st.number_input(
-                "カスタム換算文字数（1ページあたり）",
+        with p_col2:
+            end_page = st.number_input(
+                "終了ページ",
                 min_value=1,
-                max_value=2000,
-                value=preset_map[preset_label],
-                step=10,
+                max_value=5000,
+                value=st.session_state.get("bw_end_page", total_book_pages),
+                step=1,
             )
-            in_date = st.date_input("読了日", value=datetime.now().date())
+        with p_col3:
+            book_total_pages = st.number_input(
+                "本の総ページ数",
+                min_value=1,
+                max_value=5000,
+                value=total_book_pages,
+                step=1,
+            )
 
-        # 実際の計算に使う係数
-        cpp = (
-            custom_cpp
-            if preset_label == "カスタム（下の数値を使用）"
-            else preset_map[preset_label]
+        preset_label = st.selectbox(
+            "書籍タイプ（1ページあたりの換算目安）",
+            options=[
+                "ライトノベル（420字 / ページ）",
+                "一般文芸・文庫（500字 / ページ）",
+                "新書・ビジネス書（550字 / ページ）",
+                "コミック（80字 / ページ）",
+                "カスタム（下の数値を使用）",
+            ],
         )
-        est_chars = int(in_pages * cpp)
+        preset_map = {
+            "ライトノベル（420字 / ページ）": 420,
+            "一般文芸・文庫（500字 / ページ）": 500,
+            "新書・ビジネス書（550字 / ページ）": 550,
+            "コミック（80字 / ページ）": 80,
+            "カスタム（下の数値を使用）": 420,
+        }
+        custom_cpp = st.number_input(
+            "換算文字数（1ページあたり・微調整可）",
+            min_value=1,
+            max_value=2000,
+            value=preset_map[preset_label],
+            step=10,
+        )
+        in_date = st.date_input("読書日（読了日）", value=datetime.now().date())
 
-        st.info(f"📊 **記録される推定文字数:** `{est_chars:,}` 文字 （{in_pages}ページ × {cpp}字）")
+    # ページ数と推定文字数のリアルタイム計算
+    if end_page < start_page:
+        st.error("終了ページは開始ページ以上の数値を指定してください。")
+        read_pages = 0
+    else:
+        read_pages = int(end_page - start_page + 1)
 
-        submitted = st.form_submit_button("✅ この内容でスプレッドシートに記録する", type="primary")
+    cpp = custom_cpp
+    est_chars = int(read_pages * cpp)
 
-        if submitted:
-            if not in_title.strip():
-                st.error("作品名を入力してください。")
-            elif not gas_url_input.strip():
-                st.error("サイドバーに送信先 GAS URL を設定してください。")
+    # 自動タイトル文字列の生成
+    if start_page == 1 and end_page == book_total_pages:
+        auto_title_str = f"読了: 全{book_total_pages}ページ（{cpp}字/P換算）"
+    else:
+        auto_title_str = f"{start_page}P〜{end_page}P（{read_pages}P分 / 全{book_total_pages}P・{cpp}字/P換算）"
+
+    st.info(
+        f"📊 **今回の記録内容:** `{read_pages}` ページ分（{start_page}P → {end_page}P） ＝ **`{est_chars:,}` 文字** ｜ 記録タイトル: `{in_note.strip() or auto_title_str}`"
+    )
+
+    if st.button("✅ この内容でスプレッドシートに記録する", type="primary", disabled=(read_pages <= 0)):
+        if not in_title.strip():
+            st.error("作品名を入力してください。")
+        elif not gas_url_input.strip():
+            st.error("サイドバーに送信先 GAS URL を設定してください。")
+        else:
+            now_dt = datetime.now()
+            if in_date == now_dt.date():
+                rec_dt = now_dt
             else:
-                # 読了日のタイムスタンプ生成（当日なら現在時刻、過去日ならその日の正午）
-                now_dt = datetime.now()
-                if in_date == now_dt.date():
-                    rec_dt = now_dt
-                else:
-                    rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12))
+                rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12))
 
-                entry_payload = {
-                    "workTitle": in_title.strip(),
-                    "author": in_author.strip() or "-",
-                    "genre": in_genre.strip() or "BOOK☆WALKER",
-                    "title": in_note.strip() or f"全{in_pages}ページ（{cpp}字/P換算）",
-                    "count": est_chars,
-                    "url": (bw_url or bw_data.get("url") or "-").strip(),
-                    "recordedAt": int(rec_dt.timestamp() * 1000),
-                    "site": "bookwalker",
-                }
+            entry_payload = {
+                "workTitle": in_title.strip(),
+                "author": in_author.strip() or "-",
+                "genre": in_genre.strip() or "BOOK☆WALKER",
+                "title": in_note.strip() or auto_title_str,
+                "count": est_chars,
+                "url": (bw_url or bw_data.get("url") or "-").strip(),
+                "recordedAt": int(rec_dt.timestamp() * 1000),
+                "site": "bookwalker",
+            }
 
-                with st.spinner("スプレッドシートへ送信中..."):
-                    ok, msg = send_to_gas(gas_url_input, entry_payload)
-                if ok:
-                    st.success(f"{msg}（{in_title} / {est_chars:,}字）")
-                    st.cache_data.clear()
-                else:
-                    st.error(msg)
+            with st.spinner("スプレッドシートへ送信中..."):
+                ok, msg = send_to_gas(gas_url_input, entry_payload)
+            if ok:
+                st.success(f"{msg}（{in_title} / {start_page}〜{end_page}P / {est_chars:,}字 / 日付: {in_date}）")
+                # 次回続きから読みやすいように開始ページを終了ページの次へ進めておく
+                if end_page < book_total_pages:
+                    st.session_state["bw_start_page"] = end_page + 1
+                    st.session_state["bw_end_page"] = book_total_pages
+                st.cache_data.clear()
+            else:
+                st.error(msg)
 
 
 # ------------------------------------------
@@ -585,7 +620,9 @@ with tab_logs:
 
         st.caption(f"該当件数: {len(df_search):,} 件 / 合計: {int(df_search['文字数'].sum()):,} 字")
 
-        display_cols = ["受信日時", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL", "記録時刻"]
+        # 画面上では「記録時刻」を変換した見やすい「読書日時」も先頭に表示
+        df_search["読書日時"] = df_search["日時"].dt.strftime("%Y/%m/%d %H:%M").fillna("-")
+        display_cols = ["読書日時", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL"]
         st.dataframe(
             df_search[display_cols],
             use_container_width=True,
@@ -596,7 +633,6 @@ with tab_logs:
             },
         )
 
-        # 統合済みCSVのエクスポートボタン
         csv_bytes = df_search[display_cols].to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             label="📥 表示中のデータをCSVでダウンロード",
