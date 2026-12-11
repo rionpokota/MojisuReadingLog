@@ -1,0 +1,606 @@
+import io
+import json
+import re
+import time
+from datetime import datetime
+
+import pandas as pd
+import plotly.express as px
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
+
+# ==========================================
+# 設定エリア（必要に応じて書き換えてください）
+# ==========================================
+st.set_page_config(
+    page_title="統合読書ログ＆BOOK☆WALKER記録ツール",
+    page_icon="📚",
+    layout="wide",
+)
+
+# 4サイト共通のGoogle Apps Script URL
+DEFAULT_GAS_URL = ""
+
+# スプレッドシートの「ウェブに公開(CSV)」URL（複数シート分ある場合は改行で並べて設定可能）
+DEFAULT_CSV_URLS = ""
+
+
+# スプレッドシートの列定義（A列〜I列）
+EXPECTED_COLUMNS = [
+    "受信日時",
+    "site",
+    "作品名",
+    "作者名",
+    "ジャンル",
+    "タイトル",
+    "文字数",
+    "URL",
+    "記録時刻",
+]
+
+SITE_LABELS = {
+    "kakuyomu": "カクヨム",
+    "narou": "小説家になろう",
+    "tales": "Tales",
+    "note": "note",
+    "bookwalker": "BOOK☆WALKER（概算）",
+}
+
+SITE_COLORS = {
+    "カクヨム": "#3897f0",
+    "小説家になろう": "#28a745",
+    "Tales": "#ff8c00",
+    "note": "#41c9b4",
+    "BOOK☆WALKER（概算）": "#e83e8c",
+}
+
+
+# ==========================================
+# データ読み込み・整形ロジック
+# ==========================================
+@st.cache_data(ttl=60)
+def load_csv_from_url(url: str) -> pd.DataFrame:
+    res = requests.get(url.strip(), timeout=15)
+    res.raise_for_status()
+    res.encoding = res.apparent_encoding or "utf-8"
+    return pd.read_csv(io.StringIO(res.text))
+
+
+def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -> pd.DataFrame:
+    if not df_list:
+        return pd.DataFrame(columns=EXPECTED_COLUMNS)
+
+    normalized_parts = []
+    for raw_df in df_list:
+        part = raw_df.copy()
+        # noteシート（8列）のように「ジャンル」列が無いCSVを自動判別して補完
+        if "ジャンル" not in part.columns:
+            part["ジャンル"] = "note記事"
+
+        # 他の不足列があれば補完
+        for col in EXPECTED_COLUMNS:
+            if col not in part.columns:
+                part[col] = "-"
+
+        normalized_parts.append(part[EXPECTED_COLUMNS])
+
+    df = pd.concat(normalized_parts, ignore_index=True)
+
+    # 文字数を数値化
+    df["文字数"] = (
+        df["文字数"]
+        .astype(str)
+        .str.replace(",", "", regex=False)
+        .str.extract(r"(\d+)")[0]
+        .fillna(0)
+        .astype(int)
+    )
+
+    # 文字列の欠損補完
+    for col in ["site", "作品名", "作者名", "ジャンル", "タイトル", "URL"]:
+        df[col] = df[col].fillna("-").astype(str).str.strip()
+        df.loc[df[col] == "", col] = "-"
+
+    # site名の正規化と表示用ラベル
+    df["site_key"] = df["site"].str.lower()
+    df["媒体"] = df["site_key"].map(SITE_LABELS).fillna(df["site"])
+
+    # note等でジャンルが「-」になっている行も補完
+    df.loc[(df["site_key"] == "note") & (df["ジャンル"] == "-"), "ジャンル"] = "note記事"
+
+    # 記録時刻（13桁Unixミリ秒数値）と受信日時（文字列）の両対応パース
+    def parse_mixed_datetime(series: pd.Series) -> pd.Series:
+        num = pd.to_numeric(series, errors="coerce")
+        # ミリ秒タイムスタンプ（1e11以上）をJSTに変換
+        dt_ms = pd.to_datetime(num, unit="ms", utc=True, errors="coerce").dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
+        # 文字列の日時（2026/12/11 21:00:00 等）をパース
+        dt_str = pd.to_datetime(series.where(num.isna()), errors="coerce")
+        return dt_ms.fillna(dt_str)
+
+    dt_record = parse_mixed_datetime(df["記録時刻"])
+    dt_recv = parse_mixed_datetime(df["受信日時"])
+    df["日時"] = dt_record.fillna(dt_recv)
+
+    # 日付・年月カラム作成
+    df["日付"] = df["日時"].dt.date
+    df["年月"] = df["日時"].dt.to_period("M").astype(str)
+    df.loc[df["日時"].isna(), "年月"] = "日付不明"
+
+    # 重複除外（同じURLかつ同じ日付の重複記録を1件にまとめる）
+    if deduplicate:
+        has_url = df["URL"].str.startswith("http")
+        df_with_url = df[has_url].drop_duplicates(subset=["URL", "日付"], keep="last")
+        df_no_url = df[~has_url]
+        df = pd.concat([df_with_url, df_no_url], ignore_index=True)
+
+    # 新しい順にソート
+    df = df.sort_values(by="日時", ascending=False, na_position="last").reset_index(drop=True)
+    return df
+
+
+# ==========================================
+# BOOK☆WALKER スクレイピング処理
+# ==========================================
+def fetch_bookwalker_info(url: str) -> dict:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    res = requests.get(url.strip(), headers=headers, timeout=15)
+    res.raise_for_status()
+    soup = BeautifulSoup(res.text, "html.parser")
+
+    # 1. タイトル取得
+    title = ""
+    h1 = soup.find("h1")
+    if h1:
+        title = h1.get_text(strip=True)
+    if not title:
+        og_title = soup.find("meta", property="og:title")
+        if og_title and og_title.get("content"):
+            title = og_title["content"].split(" - ")[0].strip()
+
+    # 2. 著者・レーベル・ページ数の抽出
+    author = "-"
+    label = "BOOK☆WALKER"
+    pages = 0
+
+    pairs = []
+    for dt in soup.find_all("dt"):
+        dd = dt.find_next_sibling("dd")
+        if dd:
+            pairs.append((dt.get_text(strip=True), dd.get_text(strip=True)))
+    for th in soup.find_all("th"):
+        td = th.find_next_sibling("td")
+        if td:
+            pairs.append((th.get_text(strip=True), td.get_text(strip=True)))
+
+    for key, val in pairs:
+        if ("著者" in key or "作者" in key) and author == "-":
+            author = re.sub(r"\s+", " ", val).strip()
+        elif ("レーベル" in key or "ジャンル" in key) and label == "BOOK☆WALKER":
+            label = re.sub(r"\s+", " ", val).strip()
+        elif "ページ数" in key and pages == 0:
+            m = re.search(r"(\d+)\s*ページ", val)
+            if m:
+                pages = int(m.group(1))
+
+    if pages == 0:
+        m = re.search(r"ページ数[：:\s]*(\d+)\s*ページ", soup.get_text())
+        if m:
+            pages = int(m.group(1))
+
+    return {
+        "workTitle": title or "タイトル不明",
+        "author": author or "-",
+        "genre": label or "BOOK☆WALKER",
+        "pages": pages,
+        "url": url.strip(),
+    }
+
+
+def send_to_gas(gas_url: str, entry: dict) -> tuple[bool, str]:
+    payload = {
+        "action": "append",
+        "site": "bookwalker",
+        "entry": entry,
+    }
+    try:
+        res = requests.post(
+            gas_url.strip(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            timeout=15,
+        )
+        if res.status_code == 200:
+            return True, "スプレッドシートへ記録しました！"
+        return False, f"GASエラー (HTTP {res.status_code}): {res.text[:100]}"
+    except Exception as e:
+        return False, f"通信エラー: {e}"
+
+
+# ==========================================
+# サイドバー（データソース・設定）
+# ==========================================
+with st.sidebar:
+    st.header("⚙️ データソース設定")
+
+    # Streamlit CloudのSecretsがあれば優先使用
+    secret_csv = st.secrets.get("CSV_URLS", DEFAULT_CSV_URLS) if hasattr(st, "secrets") else DEFAULT_CSV_URLS
+    secret_gas = st.secrets.get("GAS_URL", DEFAULT_GAS_URL) if hasattr(st, "secrets") else DEFAULT_GAS_URL
+
+    csv_urls_input = st.text_area(
+        "スプレッドシートCSV公開URL（複数ある場合は改行区切り）",
+        value=secret_csv,
+        height=100,
+        placeholder="https://docs.google.com/spreadsheets/d/e/.../pub?output=csv",
+    )
+
+    uploaded_files = st.file_uploader(
+        "またはCSVファイルを直接アップロード（複数選択可）",
+        type=["csv"],
+        accept_multiple_files=True,
+    )
+
+    deduplicate = st.checkbox("同日・同一URLの重複記録を自動除外する", value=True)
+
+    if st.button("🔄 最新データを再読み込み", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+    st.divider()
+    gas_url_input = st.text_input("送信先 GAS URL", value=secret_gas)
+
+
+# ==========================================
+# データ取得実行
+# ==========================================
+raw_dfs = []
+load_errors = []
+
+if csv_urls_input.strip():
+    for u in csv_urls_input.strip().splitlines():
+        if u.strip():
+            try:
+                raw_dfs.append(load_csv_from_url(u))
+            except Exception as e:
+                load_errors.append(f"URL読み込みエラー ({u[:30]}...): {e}")
+
+if uploaded_files:
+    for f in uploaded_files:
+        try:
+            raw_dfs.append(pd.read_csv(f))
+        except Exception as e:
+            load_errors.append(f"ファイル読み込みエラー ({f.name}): {e}")
+
+for err in load_errors:
+    st.sidebar.error(err)
+
+df_all = normalize_dataframe(raw_dfs, deduplicate=deduplicate)
+
+
+# ==========================================
+# メイン画面（タブ切り替え）
+# ==========================================
+st.title("📚 統合読書ログ ダッシュボード")
+
+tab_dash, tab_bw, tab_logs = st.tabs(
+    ["📊 統合ダッシュボード", "➕ BOOK☆WALKER 記録追加", "📋 履歴一覧・検索"]
+)
+
+# ------------------------------------------
+# タブ1: 統合ダッシュボード
+# ------------------------------------------
+with tab_dash:
+    if df_all.empty:
+        st.info(
+            "👈 左のサイドバーにスプレッドシートの「ウェブに公開（CSV）」URLを入力するか、CSVファイルをアップロードするとグラフが表示されます。"
+        )
+    else:
+        # フィルタバー
+        f_col1, f_col2 = st.columns([2, 2])
+        with f_col1:
+            available_sites = list(df_all["媒体"].unique())
+            selected_sites = st.multiselect(
+                "表示する媒体",
+                options=available_sites,
+                default=available_sites,
+            )
+        with f_col2:
+            valid_dates = df_all["日付"].dropna()
+            if not valid_dates.empty:
+                min_d, max_d = valid_dates.min(), valid_dates.max()
+                date_range = st.date_input(
+                    "集計期間",
+                    value=(min_d, max_d),
+                    min_value=min_d,
+                    max_value=max_d,
+                )
+            else:
+                date_range = None
+
+        df_filtered = df_all[df_all["媒体"].isin(selected_sites)].copy()
+        if isinstance(date_range, tuple) and len(date_range) == 2:
+            start_d, end_d = date_range
+            df_filtered = df_filtered[
+                (df_filtered["日付"] >= start_d) & (df_filtered["日付"] <= end_d)
+            ]
+
+        # KPIサマリー
+        total_chars = int(df_filtered["文字数"].sum())
+        total_records = len(df_filtered)
+        unique_works = df_filtered["作品名"].nunique()
+        bunko_equiv = total_chars / 100000  # 文庫本1冊 ≒ 10万字換算
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("累計読書文字数", f"{total_chars:,} 字")
+        k2.metric("文庫本換算（10万字/冊）", f"約 {bunko_equiv:.1f} 冊分")
+        k3.metric("読了エピソード / 冊数", f"{total_records:,} 件")
+        k4.metric("読んだ作品数", f"{unique_works:,} 作品")
+
+        st.divider()
+
+        # グラフ1: 時系列推移（月別 / 日別切り替え）
+        chart_header_col1, chart_header_col2 = st.columns([3, 1])
+        with chart_header_col1:
+            st.subheader("📈 読書文字数の推移（媒体別）")
+        with chart_header_col2:
+            granularity = st.radio("集計単位", ["月別", "日別"], horizontal=True)
+
+        df_valid_time = df_filtered.dropna(subset=["日時"]).copy()
+        if not df_valid_time.empty:
+            group_col = "年月" if granularity == "月別" else "日付"
+            trend_df = (
+                df_valid_time.groupby([group_col, "媒体"], as_index=False)["文字数"]
+                .sum()
+                .sort_values(group_col)
+            )
+            fig_trend = px.bar(
+                trend_df,
+                x=group_col,
+                y="文字数",
+                color="媒体",
+                color_discrete_map=SITE_COLORS,
+                text_auto=".2s",
+                labels={group_col: granularity, "文字数": "文字数"},
+            )
+            fig_trend.update_layout(barmode="stack", hovermode="x unified", height=400)
+            st.plotly_chart(fig_trend, use_container_width=True)
+        else:
+            st.warning("有効な日時データがないため推移グラフを表示できません。")
+
+        # グラフ2 & 3: 媒体別シェア ＆ ジャンル別シェア
+        g_col1, g_col2 = st.columns(2)
+        with g_col1:
+            st.subheader("🌐 媒体別 読書文字数割合")
+            site_summary = (
+                df_filtered.groupby("媒体", as_index=False)["文字数"]
+                .sum()
+                .sort_values("文字数", ascending=False)
+            )
+            fig_site = px.pie(
+                site_summary,
+                names="媒体",
+                values="文字数",
+                color="媒体",
+                color_discrete_map=SITE_COLORS,
+                hole=0.4,
+            )
+            fig_site.update_traces(textposition="inside", textinfo="percent+label")
+            st.plotly_chart(fig_site, use_container_width=True)
+
+        with g_col2:
+            st.subheader("🏷️ ジャンル / レーベル別 上位10")
+            genre_summary = (
+                df_filtered[df_filtered["ジャンル"] != "-"]
+                .groupby("ジャンル", as_index=False)["文字数"]
+                .sum()
+                .sort_values("文字数", ascending=False)
+                .head(10)
+            )
+            if not genre_summary.empty:
+                fig_genre = px.bar(
+                    genre_summary.sort_values("文字数", ascending=True),
+                    x="文字数",
+                    y="ジャンル",
+                    orientation="h",
+                    text_auto=".2s",
+                )
+                st.plotly_chart(fig_genre, use_container_width=True)
+            else:
+                st.info("ジャンルデータがありません。")
+
+        # 作品別ランキング
+        st.subheader("🏆 作品別 累計読書文字数ランキング（上位20）")
+        work_ranking = (
+            df_filtered.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
+            .agg(
+                記録数=("文字数", "count"),
+                累計文字数=("文字数", "sum"),
+                最終読書日時=("日時", "max"),
+            )
+            .sort_values("累計文字数", ascending=False)
+            .head(20)
+            .reset_index(drop=True)
+        )
+        work_ranking.index += 1
+        st.dataframe(
+            work_ranking,
+            use_container_width=True,
+            column_config={
+                "累計文字数": st.column_config.NumberColumn(format="%d 字"),
+                "記録数": st.column_config.NumberColumn(format="%d 件"),
+            },
+        )
+
+
+# ------------------------------------------
+# タブ2: BOOK☆WALKER 記録追加
+# ------------------------------------------
+with tab_bw:
+    st.subheader("📖 BOOK☆WALKER 作品情報の取得と記録")
+    st.caption(
+        "BOOK☆WALKERの作品詳細ページURLを入力すると、書誌情報と総ページ数を自動取得し、推定文字数を計算してスプレッドシートへ送信します。"
+    )
+
+    bw_url = st.text_input(
+        "作品詳細ページ URL",
+        placeholder="https://bookwalker.jp/deXXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX/",
+    )
+
+    col_fetch1, col_fetch2 = st.columns([1, 4])
+    with col_fetch1:
+        fetch_clicked = st.button("🔍 情報を取得", use_container_width=True)
+
+    # URLが入力され、取得ボタンが押されたか、新しいURLが貼られたときに取得
+    if bw_url and (fetch_clicked or st.session_state.get("last_bw_url") != bw_url):
+        if "bookwalker.jp" not in bw_url:
+            st.warning("BOOK☆WALKER (`bookwalker.jp`) のURLを入力してください。")
+        else:
+            with st.spinner("BOOK☆WALKERから書誌情報を取得しています..."):
+                try:
+                    st.session_state["bw_data"] = fetch_bookwalker_info(bw_url)
+                    st.session_state["last_bw_url"] = bw_url
+                except Exception as e:
+                    st.error(f"ページの取得に失敗しました: {e}")
+
+    # 手入力モード用フォールバック初期化
+    if "bw_data" not in st.session_state:
+        st.session_state["bw_data"] = {
+            "workTitle": "",
+            "author": "-",
+            "genre": "BOOK☆WALKER",
+            "pages": 250,
+            "url": bw_url or "",
+        }
+
+    bw_data = st.session_state["bw_data"]
+
+    with st.form("bw_record_form"):
+        c1, c2 = st.columns(2)
+        with c1:
+            in_title = st.text_input("作品名（巻数含む）", value=bw_data["workTitle"])
+            in_author = st.text_input("作者名", value=bw_data["author"])
+            in_genre = st.text_input("ジャンル / レーベル", value=bw_data["genre"])
+            in_note = st.text_input("タイトル列メモ（任意）", value="")
+
+        with c2:
+            in_pages = st.number_input(
+                "総ページ数",
+                min_value=1,
+                max_value=5000,
+                value=max(1, int(bw_data["pages"] or 250)),
+                step=1,
+            )
+            preset_label = st.selectbox(
+                "書籍タイプ（1ページあたりの換算目安）",
+                options=[
+                    "ライトノベル（420字 / ページ）",
+                    "一般文芸・文庫（500字 / ページ）",
+                    "新書・ビジネス書（550字 / ページ）",
+                    "コミック（80字 / ページ）",
+                    "カスタム（下の数値を使用）",
+                ],
+            )
+            preset_map = {
+                "ライトノベル（420字 / ページ）": 420,
+                "一般文芸・文庫（500字 / ページ）": 500,
+                "新書・ビジネス書（550字 / ページ）": 550,
+                "コミック（80字 / ページ）": 80,
+                "カスタム（下の数値を使用）": 420,
+            }
+            custom_cpp = st.number_input(
+                "カスタム換算文字数（1ページあたり）",
+                min_value=1,
+                max_value=2000,
+                value=preset_map[preset_label],
+                step=10,
+            )
+            in_date = st.date_input("読了日", value=datetime.now().date())
+
+        # 実際の計算に使う係数
+        cpp = (
+            custom_cpp
+            if preset_label == "カスタム（下の数値を使用）"
+            else preset_map[preset_label]
+        )
+        est_chars = int(in_pages * cpp)
+
+        st.info(f"📊 **記録される推定文字数:** `{est_chars:,}` 文字 （{in_pages}ページ × {cpp}字）")
+
+        submitted = st.form_submit_button("✅ この内容でスプレッドシートに記録する", type="primary")
+
+        if submitted:
+            if not in_title.strip():
+                st.error("作品名を入力してください。")
+            elif not gas_url_input.strip():
+                st.error("サイドバーに送信先 GAS URL を設定してください。")
+            else:
+                # 読了日のタイムスタンプ生成（当日なら現在時刻、過去日ならその日の正午）
+                now_dt = datetime.now()
+                if in_date == now_dt.date():
+                    rec_dt = now_dt
+                else:
+                    rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12))
+
+                entry_payload = {
+                    "workTitle": in_title.strip(),
+                    "author": in_author.strip() or "-",
+                    "genre": in_genre.strip() or "BOOK☆WALKER",
+                    "title": in_note.strip() or f"全{in_pages}ページ（{cpp}字/P換算）",
+                    "count": est_chars,
+                    "url": (bw_url or bw_data.get("url") or "-").strip(),
+                    "recordedAt": int(rec_dt.timestamp() * 1000),
+                    "site": "bookwalker",
+                }
+
+                with st.spinner("スプレッドシートへ送信中..."):
+                    ok, msg = send_to_gas(gas_url_input, entry_payload)
+                if ok:
+                    st.success(f"{msg}（{in_title} / {est_chars:,}字）")
+                    st.cache_data.clear()
+                else:
+                    st.error(msg)
+
+
+# ------------------------------------------
+# タブ3: 履歴一覧・検索
+# ------------------------------------------
+with tab_logs:
+    st.subheader("📋 全記録一覧・検索")
+    if df_all.empty:
+        st.info("データがありません。")
+    else:
+        search_kw = st.text_input("キーワード検索（作品名・作者名・タイトル・ジャンル）", "")
+        df_search = df_all.copy()
+        if search_kw.strip():
+            kw = search_kw.strip().lower()
+            mask = (
+                df_search["作品名"].str.lower().str.contains(kw, na=False)
+                | df_search["作者名"].str.lower().str.contains(kw, na=False)
+                | df_search["タイトル"].str.lower().str.contains(kw, na=False)
+                | df_search["ジャンル"].str.lower().str.contains(kw, na=False)
+            )
+            df_search = df_search[mask]
+
+        st.caption(f"該当件数: {len(df_search):,} 件 / 合計: {int(df_search['文字数'].sum()):,} 字")
+
+        display_cols = ["受信日時", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL", "記録時刻"]
+        st.dataframe(
+            df_search[display_cols],
+            use_container_width=True,
+            height=500,
+            column_config={
+                "文字数": st.column_config.NumberColumn(format="%d 字"),
+                "URL": st.column_config.LinkColumn("URL"),
+            },
+        )
+
+        # 統合済みCSVのエクスポートボタン
+        csv_bytes = df_search[display_cols].to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            label="📥 表示中のデータをCSVでダウンロード",
+            data=csv_bytes,
+            file_name=f"reading_log_merged_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
