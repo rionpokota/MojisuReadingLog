@@ -2,7 +2,8 @@ import io
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -11,7 +12,7 @@ import streamlit as st
 from bs4 import BeautifulSoup
 
 # ==========================================
-# 設定エリア（必要に応じて書き換えてください）
+# 設定エリア（必要に応じて書き換え）
 # ==========================================
 st.set_page_config(
     page_title="統合読書ログ＆BOOK☆WALKER記録ツール",
@@ -19,12 +20,13 @@ st.set_page_config(
     layout="wide",
 )
 
+JST = ZoneInfo("Asia/Tokyo")
+
 # 4サイト共通のGoogle Apps Script URL
 DEFAULT_GAS_URL = ""
 
 # スプレッドシートの「ウェブに公開(CSV)」URL（複数シート分ある場合は改行で並べて設定可能）
 DEFAULT_CSV_URLS = ""
-
 
 # スプレッドシートの列定義（A列〜I列）
 EXPECTED_COLUMNS = [
@@ -112,9 +114,7 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
     # 記録時刻（13桁Unixミリ秒数値）と受信日時（文字列）の両対応パース
     def parse_mixed_datetime(series: pd.Series) -> pd.Series:
         num = pd.to_numeric(series, errors="coerce")
-        # ミリ秒タイムスタンプ（1e11以上）をJSTに変換
         dt_ms = pd.to_datetime(num, unit="ms", utc=True, errors="coerce").dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
-        # 文字列の日時（2026/12/11 21:00:00 等）をパース
         dt_str = pd.to_datetime(series.where(num.isna()), errors="coerce")
         return dt_ms.fillna(dt_str)
 
@@ -150,7 +150,6 @@ def fetch_bookwalker_info(url: str) -> dict:
     res.raise_for_status()
     soup = BeautifulSoup(res.text, "html.parser")
 
-    # 1. タイトル取得
     title = ""
     h1 = soup.find("h1")
     if h1:
@@ -160,7 +159,6 @@ def fetch_bookwalker_info(url: str) -> dict:
         if og_title and og_title.get("content"):
             title = og_title["content"].split(" - ")[0].strip()
 
-    # 2. 著者・レーベル・ページ数の抽出
     author = "-"
     label = "BOOK☆WALKER"
     pages = 0
@@ -225,7 +223,6 @@ def send_to_gas(gas_url: str, entry: dict) -> tuple[bool, str]:
 with st.sidebar:
     st.header("⚙️ データソース設定")
 
-    # Streamlit CloudのSecretsがあれば優先使用
     secret_csv = st.secrets.get("CSV_URLS", DEFAULT_CSV_URLS) if hasattr(st, "secrets") else DEFAULT_CSV_URLS
     secret_gas = st.secrets.get("GAS_URL", DEFAULT_GAS_URL) if hasattr(st, "secrets") else DEFAULT_GAS_URL
 
@@ -284,8 +281,8 @@ df_all = normalize_dataframe(raw_dfs, deduplicate=deduplicate)
 # ==========================================
 st.title("📚 統合読書ログ ダッシュボード")
 
-tab_dash, tab_bw, tab_logs = st.tabs(
-    ["📊 統合ダッシュボード", "➕ BOOK☆WALKER 記録追加", "📋 履歴一覧・検索"]
+tab_dash, tab_today, tab_bw, tab_logs = st.tabs(
+    ["📊 統合ダッシュボード", "📅 今日のログ", "➕ BOOK☆WALKER 記録追加", "📋 履歴一覧・検索"]
 )
 
 # ------------------------------------------
@@ -297,7 +294,6 @@ with tab_dash:
             "👈 左のサイドバーにスプレッドシートの「ウェブに公開（CSV）」URLを入力するか、CSVファイルをアップロードするとグラフが表示されます。"
         )
     else:
-        # フィルタバー
         f_col1, f_col2 = st.columns([2, 2])
         with f_col1:
             available_sites = list(df_all["媒体"].unique())
@@ -326,11 +322,10 @@ with tab_dash:
                 (df_filtered["日付"] >= start_d) & (df_filtered["日付"] <= end_d)
             ]
 
-        # KPIサマリー
         total_chars = int(df_filtered["文字数"].sum())
         total_records = len(df_filtered)
         unique_works = df_filtered["作品名"].nunique()
-        bunko_equiv = total_chars / 100000  # 文庫本1冊 ≒ 10万字換算
+        bunko_equiv = total_chars / 100000
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("累計読書文字数", f"{total_chars:,} 字")
@@ -340,7 +335,6 @@ with tab_dash:
 
         st.divider()
 
-        # グラフ1: 時系列推移（月別 / 日別切り替え）
         chart_header_col1, chart_header_col2 = st.columns([3, 1])
         with chart_header_col1:
             st.subheader("📈 読書文字数の推移（媒体別）")
@@ -369,7 +363,6 @@ with tab_dash:
         else:
             st.warning("有効な日時データがないため推移グラフを表示できません。")
 
-        # グラフ2 & 3: 媒体別シェア ＆ ジャンル別シェア
         g_col1, g_col2 = st.columns(2)
         with g_col1:
             st.subheader("🌐 媒体別 読書文字数割合")
@@ -410,7 +403,6 @@ with tab_dash:
             else:
                 st.info("ジャンルデータがありません。")
 
-        # 作品別ランキング
         st.subheader("🏆 作品別 累計読書文字数ランキング（上位20）")
         work_ranking = (
             df_filtered.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
@@ -435,7 +427,102 @@ with tab_dash:
 
 
 # ------------------------------------------
-# タブ2: BOOK☆WALKER 記録追加
+# タブ2: 今日のログ（日次専用ビュー）
+# ------------------------------------------
+with tab_today:
+    today_jst = datetime.now(JST).date()
+
+    head_col1, head_col2 = st.columns([3, 1])
+    with head_col1:
+        st.subheader("📅 今日の読書ログ")
+    with head_col2:
+        target_date = st.date_input("表示する日付", value=today_jst, key="today_tab_date")
+
+    if df_all.empty:
+        st.info("データがありません。サイドバーからCSVを設定してください。")
+    else:
+        df_day = df_all[df_all["日付"] == target_date].copy()
+        prev_date = target_date - timedelta(days=1)
+        df_prev = df_all[df_all["日付"] == prev_date]
+
+        day_chars = int(df_day["文字数"].sum())
+        prev_chars = int(df_prev["文字数"].sum())
+        diff_chars = day_chars - prev_chars
+
+        day_records = len(df_day)
+        day_works = df_day["作品名"].nunique()
+        day_bunko = day_chars / 100000
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            f"{target_date.strftime('%m/%d')} の読書文字数",
+            f"{day_chars:,} 字",
+            delta=f"{diff_chars:+,} 字（前日比）",
+        )
+        m2.metric("文庫本換算（10万字/冊）", f"約 {day_bunko:.2f} 冊分")
+        m3.metric("読了エピソード / 冊数", f"{day_records:,} 件")
+        m4.metric("読んだ作品数", f"{day_works:,} 作品")
+
+        st.divider()
+
+        if df_day.empty:
+            st.info(f"{target_date.strftime('%Y年%m月%d日')} の読書記録はまだありません。")
+        else:
+            d_col1, d_col2 = st.columns(2)
+            with d_col1:
+                st.markdown("#### 🌐 媒体別 文字数")
+                day_site = (
+                    df_day.groupby("媒体", as_index=False)["文字数"]
+                    .sum()
+                    .sort_values("文字数", ascending=True)
+                )
+                fig_day_site = px.bar(
+                    day_site,
+                    x="文字数",
+                    y="媒体",
+                    color="媒体",
+                    color_discrete_map=SITE_COLORS,
+                    orientation="h",
+                    text_auto=",",
+                )
+                fig_day_site.update_layout(showlegend=False, height=280, margin=dict(t=10, b=10))
+                st.plotly_chart(fig_day_site, use_container_width=True)
+
+            with d_col2:
+                st.markdown("#### 📖 この日に読んだ作品別内訳")
+                day_works_df = (
+                    df_day.groupby(["媒体", "作品名"], as_index=False)
+                    .agg(件数=("文字数", "count"), 合計文字数=("文字数", "sum"))
+                    .sort_values("合計文字数", ascending=False)
+                    .reset_index(drop=True)
+                )
+                day_works_df.index += 1
+                st.dataframe(
+                    day_works_df,
+                    use_container_width=True,
+                    height=280,
+                    column_config={
+                        "合計文字数": st.column_config.NumberColumn(format="%d 字"),
+                        "件数": st.column_config.NumberColumn(format="%d 件"),
+                    },
+                )
+
+            st.markdown("#### 🕒 タイムライン履歴（新しい順）")
+            df_day["時刻"] = df_day["日時"].dt.strftime("%H:%M").fillna("-")
+            day_cols = ["時刻", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL"]
+            st.dataframe(
+                df_day[day_cols],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "文字数": st.column_config.NumberColumn(format="%d 字"),
+                    "URL": st.column_config.LinkColumn("URL"),
+                },
+            )
+
+
+# ------------------------------------------
+# タブ3: BOOK☆WALKER 記録追加
 # ------------------------------------------
 with tab_bw:
     st.subheader("📖 BOOK☆WALKER 作品情報の取得と記録")
@@ -461,7 +548,6 @@ with tab_bw:
                     fetched = fetch_bookwalker_info(bw_url)
                     st.session_state["bw_data"] = fetched
                     st.session_state["last_bw_url"] = bw_url
-                    # 新しい作品を取得したら開始1〜終了(総ページ数)にリセット
                     st.session_state["bw_start_page"] = 1
                     st.session_state["bw_end_page"] = max(1, int(fetched["pages"] or 250))
                 except Exception as e:
@@ -540,9 +626,8 @@ with tab_bw:
             value=preset_map[preset_label],
             step=10,
         )
-        in_date = st.date_input("読書日（読了日）", value=datetime.now().date())
+        in_date = st.date_input("読書日（読了日）", value=datetime.now(JST).date())
 
-    # ページ数と推定文字数のリアルタイム計算
     if end_page < start_page:
         st.error("終了ページは開始ページ以上の数値を指定してください。")
         read_pages = 0
@@ -552,7 +637,6 @@ with tab_bw:
     cpp = custom_cpp
     est_chars = int(read_pages * cpp)
 
-    # 自動タイトル文字列の生成
     if start_page == 1 and end_page == book_total_pages:
         auto_title_str = f"読了: 全{book_total_pages}ページ（{cpp}字/P換算）"
     else:
@@ -568,11 +652,11 @@ with tab_bw:
         elif not gas_url_input.strip():
             st.error("サイドバーに送信先 GAS URL を設定してください。")
         else:
-            now_dt = datetime.now()
+            now_dt = datetime.now(JST)
             if in_date == now_dt.date():
                 rec_dt = now_dt
             else:
-                rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12))
+                rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12), tzinfo=JST)
 
             entry_payload = {
                 "workTitle": in_title.strip(),
@@ -589,7 +673,6 @@ with tab_bw:
                 ok, msg = send_to_gas(gas_url_input, entry_payload)
             if ok:
                 st.success(f"{msg}（{in_title} / {start_page}〜{end_page}P / {est_chars:,}字 / 日付: {in_date}）")
-                # 次回続きから読みやすいように開始ページを終了ページの次へ進めておく
                 if end_page < book_total_pages:
                     st.session_state["bw_start_page"] = end_page + 1
                     st.session_state["bw_end_page"] = book_total_pages
@@ -599,7 +682,7 @@ with tab_bw:
 
 
 # ------------------------------------------
-# タブ3: 履歴一覧・検索
+# タブ4: 履歴一覧・検索
 # ------------------------------------------
 with tab_logs:
     st.subheader("📋 全記録一覧・検索")
@@ -620,7 +703,6 @@ with tab_logs:
 
         st.caption(f"該当件数: {len(df_search):,} 件 / 合計: {int(df_search['文字数'].sum()):,} 字")
 
-        # 画面上では「記録時刻」を変換した見やすい「読書日時」も先頭に表示
         df_search["読書日時"] = df_search["日時"].dt.strftime("%Y/%m/%d %H:%M").fillna("-")
         display_cols = ["読書日時", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL"]
         st.dataframe(
@@ -637,6 +719,6 @@ with tab_logs:
         st.download_button(
             label="📥 表示中のデータをCSVでダウンロード",
             data=csv_bytes,
-            file_name=f"reading_log_merged_{datetime.now().strftime('%Y%m%d')}.csv",
+            file_name=f"reading_log_merged_{datetime.now(JST).strftime('%Y%m%d')}.csv",
             mime="text/csv",
         )
