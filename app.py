@@ -76,11 +76,9 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
     normalized_parts = []
     for raw_df in df_list:
         part = raw_df.copy()
-        # noteシート（8列）のように「ジャンル」列が無いCSVを自動判別して補完
         if "ジャンル" not in part.columns:
             part["ジャンル"] = "note記事"
 
-        # 他の不足列があれば補完
         for col in EXPECTED_COLUMNS:
             if col not in part.columns:
                 part[col] = "-"
@@ -89,7 +87,6 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
 
     df = pd.concat(normalized_parts, ignore_index=True)
 
-    # 文字数を数値化
     df["文字数"] = (
         df["文字数"]
         .astype(str)
@@ -99,19 +96,15 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
         .astype(int)
     )
 
-    # 文字列の欠損補完
     for col in ["site", "作品名", "作者名", "ジャンル", "タイトル", "URL"]:
         df[col] = df[col].fillna("-").astype(str).str.strip()
         df.loc[df[col] == "", col] = "-"
 
-    # site名の正規化と表示用ラベル
     df["site_key"] = df["site"].str.lower()
     df["媒体"] = df["site_key"].map(SITE_LABELS).fillna(df["site"])
 
-    # note等でジャンルが「-」になっている行も補完
     df.loc[(df["site_key"] == "note") & (df["ジャンル"] == "-"), "ジャンル"] = "note記事"
 
-    # 記録時刻（13桁Unixミリ秒数値）と受信日時（文字列）の両対応パース
     def parse_mixed_datetime(series: pd.Series) -> pd.Series:
         num = pd.to_numeric(series, errors="coerce")
         dt_ms = pd.to_datetime(num, unit="ms", utc=True, errors="coerce").dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
@@ -122,25 +115,22 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
     dt_recv = parse_mixed_datetime(df["受信日時"])
     df["日時"] = dt_record.fillna(dt_recv)
 
-    # 日付・年月カラム作成
     df["日付"] = df["日時"].dt.date
     df["年月"] = df["日時"].dt.to_period("M").astype(str)
     df.loc[df["日時"].isna(), "年月"] = "日付不明"
 
-    # 重複除外（同じURLかつ同じ日付の重複記録を1件にまとめる）
     if deduplicate:
         has_url = df["URL"].str.startswith("http")
         df_with_url = df[has_url].drop_duplicates(subset=["URL", "日付"], keep="last")
         df_no_url = df[~has_url]
         df = pd.concat([df_with_url, df_no_url], ignore_index=True)
 
-    # 新しい順にソート
     df = df.sort_values(by="日時", ascending=False, na_position="last").reset_index(drop=True)
     return df
 
 
 # ==========================================
-# BOOK☆WALKER スクレイピング処理
+# BOOK☆WALKER スクレイピング＆履歴抽出処理
 # ==========================================
 def fetch_bookwalker_info(url: str) -> dict:
     headers = {
@@ -192,9 +182,66 @@ def fetch_bookwalker_info(url: str) -> dict:
         "workTitle": title or "タイトル不明",
         "author": author or "-",
         "genre": label or "BOOK☆WALKER",
-        "pages": pages,
+        "pages": pages or 250,
+        "cpp": 420,
+        "lastEndPage": 0,
         "url": url.strip(),
     }
+
+
+def extract_remembered_books(df_all: pd.DataFrame) -> dict[str, dict]:
+    """過去のCSV記録とセッション内キャッシュから記憶済みのBOOK☆WALKER書籍辞書を構築"""
+    books: dict[str, dict] = {}
+
+    if not df_all.empty and "site_key" in df_all.columns:
+        bw_df = df_all[df_all["site_key"] == "bookwalker"].copy()
+        for _, row in bw_df.iterrows():
+            w_title = str(row.get("作品名", "")).strip()
+            if not w_title or w_title == "-":
+                continue
+
+            memo_title = str(row.get("タイトル", ""))
+            # 「全320ページ」「全320P」から総ページ数を復元
+            m_total = re.search(r"全(\d+)(?:ページ|P)", memo_title)
+            total_p = int(m_total.group(1)) if m_total else 250
+
+            # 「420字/P換算」から1ページあたり文字数を復元
+            m_cpp = re.search(r"(\d+)字/P", memo_title)
+            cpp_val = int(m_cpp.group(1)) if m_cpp else 420
+
+            # 「1P〜45P」から前回どこまで読んだかを復元
+            m_end = re.search(r"\d+P〜(\d+)P", memo_title)
+            end_p = int(m_end.group(1)) if m_end else 0
+
+            url_val = str(row.get("URL", "")).strip()
+            if url_val == "-":
+                url_val = ""
+
+            if w_title not in books:
+                books[w_title] = {
+                    "workTitle": w_title,
+                    "author": str(row.get("作者名", "-")).strip() or "-",
+                    "genre": str(row.get("ジャンル", "BOOK☆WALKER")).strip() or "BOOK☆WALKER",
+                    "pages": total_p,
+                    "cpp": cpp_val,
+                    "lastEndPage": end_p,
+                    "url": url_val,
+                }
+            else:
+                # 既にある場合、URLやより大きい総ページ数・最新到達ページがあれば補完
+                if not books[w_title]["url"] and url_val:
+                    books[w_title]["url"] = url_val
+                if m_total and total_p > 0:
+                    books[w_title]["pages"] = total_p
+                if end_p > books[w_title]["lastEndPage"]:
+                    books[w_title]["lastEndPage"] = end_p
+
+    # セッション中に新しく検索・登録した本をマージ（最新情報を優先）
+    session_books = st.session_state.get("bw_remembered_books", {})
+    for k, v in session_books.items():
+        books[k] = v
+
+    return books
 
 
 def send_to_gas(gas_url: str, entry: dict) -> tuple[bool, str]:
@@ -527,11 +574,57 @@ with tab_today:
 with tab_bw:
     st.subheader("📖 BOOK☆WALKER 作品情報の取得と記録")
     st.caption(
-        "BOOK☆WALKERの作品詳細ページURLを入力すると書誌情報と総ページ数を自動取得します。1冊丸ごとでも、途中までのページ区間（例: 1〜45ページ）でも記録できます。"
+        "一度検索または記録した本は自動的に記憶され、下のプルダウンからいつでも呼び出せます。続きのページから読む場合も自動で次のページをセットします。"
     )
 
+    if "bw_remembered_books" not in st.session_state:
+        st.session_state["bw_remembered_books"] = {}
+
+    if "bw_data" not in st.session_state:
+        st.session_state["bw_data"] = {
+            "workTitle": "",
+            "author": "-",
+            "genre": "BOOK☆WALKER",
+            "pages": 250,
+            "cpp": 420,
+            "lastEndPage": 0,
+            "url": "",
+        }
+
+    # 過去のCSV＋セッション内で取得した本の辞書を取得
+    remembered_books = extract_remembered_books(df_all)
+
+    # 1. 記憶済みの本からワンクリック呼び出し
+    if remembered_books:
+        book_options = ["（新規URLから検索 / 手動入力）"] + list(remembered_books.keys())
+        selected_book = st.selectbox(
+            "📚 記憶済みの本から呼び出す（過去ログ＆検索履歴から自動取得）",
+            options=book_options,
+            key="bw_saved_book_selector",
+        )
+        if selected_book != "（新規URLから検索 / 手動入力）":
+            if st.session_state.get("last_selected_saved_book") != selected_book:
+                chosen = remembered_books[selected_book]
+                st.session_state["bw_data"] = chosen.copy()
+                st.session_state["last_selected_saved_book"] = selected_book
+                st.session_state["bw_url_input"] = chosen.get("url", "")
+                # 前回途中まで読んでいた場合は、その次のページを開始ページに自動セット
+                last_end = int(chosen.get("lastEndPage", 0))
+                tot_p = max(1, int(chosen.get("pages", 250)))
+                if 0 < last_end < tot_p:
+                    st.session_state["bw_start_page"] = last_end + 1
+                    st.session_state["bw_end_page"] = tot_p
+                else:
+                    st.session_state["bw_start_page"] = 1
+                    st.session_state["bw_end_page"] = tot_p
+                st.session_state["bw_custom_cpp"] = int(chosen.get("cpp", 420))
+        else:
+            st.session_state["last_selected_saved_book"] = None
+
+    # 2. 新規URL検索
     bw_url = st.text_input(
         "作品詳細ページ URL",
+        key="bw_url_input",
         placeholder="https://bookwalker.jp/deXXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX/",
     )
 
@@ -550,17 +643,11 @@ with tab_bw:
                     st.session_state["last_bw_url"] = bw_url
                     st.session_state["bw_start_page"] = 1
                     st.session_state["bw_end_page"] = max(1, int(fetched["pages"] or 250))
+                    # 検索した時点で記憶リストにも自動保存
+                    if fetched["workTitle"] and fetched["workTitle"] != "タイトル不明":
+                        st.session_state["bw_remembered_books"][fetched["workTitle"]] = fetched.copy()
                 except Exception as e:
                     st.error(f"ページの取得に失敗しました: {e}")
-
-    if "bw_data" not in st.session_state:
-        st.session_state["bw_data"] = {
-            "workTitle": "",
-            "author": "-",
-            "genre": "BOOK☆WALKER",
-            "pages": 250,
-            "url": bw_url or "",
-        }
 
     bw_data = st.session_state["bw_data"]
     total_book_pages = max(1, int(bw_data.get("pages") or 250))
@@ -617,7 +704,7 @@ with tab_bw:
             "一般文芸・文庫（500字 / ページ）": 500,
             "新書・ビジネス書（550字 / ページ）": 550,
             "コミック（80字 / ページ）": 80,
-            "カスタム（下の数値を使用）": 420,
+            "カスタム（下の数値を使用）": st.session_state.get("bw_custom_cpp", 420),
         }
         custom_cpp = st.number_input(
             "換算文字数（1ページあたり・微調整可）",
@@ -658,13 +745,16 @@ with tab_bw:
             else:
                 rec_dt = datetime.combine(in_date, datetime.min.time().replace(hour=12), tzinfo=JST)
 
+            clean_title = in_title.strip()
+            clean_url = (bw_url or bw_data.get("url") or "-").strip()
+
             entry_payload = {
-                "workTitle": in_title.strip(),
+                "workTitle": clean_title,
                 "author": in_author.strip() or "-",
                 "genre": in_genre.strip() or "BOOK☆WALKER",
                 "title": in_note.strip() or auto_title_str,
                 "count": est_chars,
-                "url": (bw_url or bw_data.get("url") or "-").strip(),
+                "url": clean_url,
                 "recordedAt": int(rec_dt.timestamp() * 1000),
                 "site": "bookwalker",
             }
@@ -672,7 +762,17 @@ with tab_bw:
             with st.spinner("スプレッドシートへ送信中..."):
                 ok, msg = send_to_gas(gas_url_input, entry_payload)
             if ok:
-                st.success(f"{msg}（{in_title} / {start_page}〜{end_page}P / {est_chars:,}字 / 日付: {in_date}）")
+                st.success(f"{msg}（{clean_title} / {start_page}〜{end_page}P / {est_chars:,}字 / 日付: {in_date}）")
+                # 記憶リストを最新のページ数・進捗・換算値で更新
+                st.session_state["bw_remembered_books"][clean_title] = {
+                    "workTitle": clean_title,
+                    "author": in_author.strip() or "-",
+                    "genre": in_genre.strip() or "BOOK☆WALKER",
+                    "pages": int(book_total_pages),
+                    "cpp": int(cpp),
+                    "lastEndPage": int(end_page),
+                    "url": "" if clean_url == "-" else clean_url,
+                }
                 if end_page < book_total_pages:
                     st.session_state["bw_start_page"] = end_page + 1
                     st.session_state["bw_end_page"] = book_total_pages
