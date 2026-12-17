@@ -384,7 +384,15 @@ with tab_dash:
                 default=available_sites,
             )
         with f_col2:
-            # クイック切り替えボタン（全期間 / 今月 / 先月）
+            # 1. 先に「集計期間」のカレンダーを表示（左の「表示する媒体」と高さを揃える）
+            date_range = st.date_input(
+                "集計期間",
+                min_value=min_d,
+                max_value=max_d,
+                key="dash_date_input",
+            )
+
+            # 2. その下にクイック切り替えボタン（全期間 / 今月 / 先月）を配置
             def set_period(s_val, e_val, mode):
                 st.session_state["dash_date_input"] = (s_val, e_val)
                 st.query_params["period"] = mode
@@ -421,14 +429,6 @@ with tab_dash:
                     on_click=set_period,
                     args=(s_last, e_last, "last_month"),
                 )
-
-            # key を直接 session_state と紐付けるため value は指定しない
-            date_range = st.date_input(
-                "集計期間",
-                min_value=min_d,
-                max_value=max_d,
-                key="dash_date_input",
-            )
 
             # 手動でカレンダー変更した場合も記憶＆URL更新
             if isinstance(date_range, tuple) and len(date_range) == 2:
