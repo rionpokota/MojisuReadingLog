@@ -341,6 +341,46 @@ with tab_dash:
             "👈 左のサイドバーにスプレッドシートの「ウェブに公開（CSV）」URLを入力するか、CSVファイルをアップロードするとグラフが表示されます。"
         )
     else:
+        today_jst = datetime.now(JST).date()
+        this_month_start = today_jst.replace(day=1)
+        prev_month_end = this_month_start - timedelta(days=1)
+        prev_month_start = prev_month_end.replace(day=1)
+
+        valid_dates = df_all["日付"].dropna()
+        if not valid_dates.empty:
+            min_d, max_d = valid_dates.min(), valid_dates.max()
+        else:
+            min_d, max_d = this_month_start, today_jst
+
+        # --- 前回選択した集計期間を URL クエリパラメータから復元 ---
+        if "dash_date_range" not in st.session_state:
+            qp_mode = st.query_params.get("period", "")
+            qp_start = st.query_params.get("start", "")
+            qp_end = st.query_params.get("end", "")
+
+            if qp_mode == "this_month":
+                st.session_state["dash_date_range"] = (this_month_start, today_jst)
+            elif qp_mode == "last_month":
+                st.session_state["dash_date_range"] = (prev_month_start, prev_month_end)
+            elif qp_start and qp_end:
+                try:
+                    s_d = datetime.strptime(qp_start, "%Y-%m-%d").date()
+                    e_d = datetime.strptime(qp_end, "%Y-%m-%d").date()
+                    st.session_state["dash_date_range"] = (s_d, e_d)
+                except ValueError:
+                    st.session_state["dash_date_range"] = (min_d, max_d)
+            else:
+                st.session_state["dash_date_range"] = (min_d, max_d)
+
+        # 範囲外ガード（新しいデータが増減した際もエラーにしない）
+        cur_start, cur_end = st.session_state["dash_date_range"]
+        if cur_start < min_d:
+            cur_start = min_d
+        if cur_end > max_d:
+            cur_end = max_d
+        if cur_start > cur_end:
+            cur_start, cur_end = min_d, max_d
+
         f_col1, f_col2 = st.columns([2, 2])
         with f_col1:
             available_sites = list(df_all["媒体"].unique())
@@ -350,17 +390,49 @@ with tab_dash:
                 default=available_sites,
             )
         with f_col2:
-            valid_dates = df_all["日付"].dropna()
-            if not valid_dates.empty:
-                min_d, max_d = valid_dates.min(), valid_dates.max()
-                date_range = st.date_input(
-                    "集計期間",
-                    value=(min_d, max_d),
-                    min_value=min_d,
-                    max_value=max_d,
-                )
-            else:
-                date_range = None
+            # クイック切り替えボタン（全期間 / 今月 / 先月）
+            b_col1, b_col2, b_col3 = st.columns(3)
+            with b_col1:
+                if st.button("全期間", use_container_width=True, key="btn_all"):
+                    st.session_state["dash_date_range"] = (min_d, max_d)
+                    st.query_params["period"] = "all"
+                    st.query_params.pop("start", None)
+                    st.query_params.pop("end", None)
+                    st.rerun()
+            with b_col2:
+                if st.button("今月", use_container_width=True, key="btn_this_month"):
+                    s_val = max(min_d, this_month_start)
+                    e_val = max(s_val, min(max_d, today_jst))
+                    st.session_state["dash_date_range"] = (s_val, e_val)
+                    st.query_params["period"] = "this_month"
+                    st.query_params.pop("start", None)
+                    st.query_params.pop("end", None)
+                    st.rerun()
+            with b_col3:
+                if st.button("先月", use_container_width=True, key="btn_last_month"):
+                    s_val = max(min_d, prev_month_start)
+                    e_val = max(s_val, min(max_d, prev_month_end))
+                    st.session_state["dash_date_range"] = (s_val, e_val)
+                    st.query_params["period"] = "last_month"
+                    st.query_params.pop("start", None)
+                    st.query_params.pop("end", None)
+                    st.rerun()
+
+            date_range = st.date_input(
+                "集計期間",
+                value=(cur_start, cur_end),
+                min_value=min_d,
+                max_value=max_d,
+                key="dash_date_input",
+            )
+
+            # 手動でカレンダー変更した場合も記憶＆URL更新
+            if isinstance(date_range, tuple) and len(date_range) == 2:
+                if date_range != (cur_start, cur_end):
+                    st.session_state["dash_date_range"] = date_range
+                    st.query_params["period"] = "custom"
+                    st.query_params["start"] = date_range[0].strftime("%Y-%m-%d")
+                    st.query_params["end"] = date_range[1].strftime("%Y-%m-%d")
 
         df_filtered = df_all[df_all["媒体"].isin(selected_sites)].copy()
         if isinstance(date_range, tuple) and len(date_range) == 2:
@@ -379,98 +451,6 @@ with tab_dash:
         k2.metric("文庫本換算（10万字/冊）", f"約 {bunko_equiv:.1f} 冊分")
         k3.metric("読了エピソード / 冊数", f"{total_records:,} 件")
         k4.metric("読んだ作品数", f"{unique_works:,} 作品")
-
-        st.divider()
-
-        chart_header_col1, chart_header_col2 = st.columns([3, 1])
-        with chart_header_col1:
-            st.subheader("📈 読書文字数の推移（媒体別）")
-        with chart_header_col2:
-            granularity = st.radio("集計単位", ["月別", "日別"], horizontal=True)
-
-        df_valid_time = df_filtered.dropna(subset=["日時"]).copy()
-        if not df_valid_time.empty:
-            group_col = "年月" if granularity == "月別" else "日付"
-            trend_df = (
-                df_valid_time.groupby([group_col, "媒体"], as_index=False)["文字数"]
-                .sum()
-                .sort_values(group_col)
-            )
-            fig_trend = px.bar(
-                trend_df,
-                x=group_col,
-                y="文字数",
-                color="媒体",
-                color_discrete_map=SITE_COLORS,
-                text_auto=".2s",
-                labels={group_col: granularity, "文字数": "文字数"},
-            )
-            fig_trend.update_layout(barmode="stack", hovermode="x unified", height=400)
-            st.plotly_chart(fig_trend, use_container_width=True)
-        else:
-            st.warning("有効な日時データがないため推移グラフを表示できません。")
-
-        g_col1, g_col2 = st.columns(2)
-        with g_col1:
-            st.subheader("🌐 媒体別 読書文字数割合")
-            site_summary = (
-                df_filtered.groupby("媒体", as_index=False)["文字数"]
-                .sum()
-                .sort_values("文字数", ascending=False)
-            )
-            fig_site = px.pie(
-                site_summary,
-                names="媒体",
-                values="文字数",
-                color="媒体",
-                color_discrete_map=SITE_COLORS,
-                hole=0.4,
-            )
-            fig_site.update_traces(textposition="inside", textinfo="percent+label")
-            st.plotly_chart(fig_site, use_container_width=True)
-
-        with g_col2:
-            st.subheader("🏷️ ジャンル / レーベル別 上位10")
-            genre_summary = (
-                df_filtered[df_filtered["ジャンル"] != "-"]
-                .groupby("ジャンル", as_index=False)["文字数"]
-                .sum()
-                .sort_values("文字数", ascending=False)
-                .head(10)
-            )
-            if not genre_summary.empty:
-                fig_genre = px.bar(
-                    genre_summary.sort_values("文字数", ascending=True),
-                    x="文字数",
-                    y="ジャンル",
-                    orientation="h",
-                    text_auto=".2s",
-                )
-                st.plotly_chart(fig_genre, use_container_width=True)
-            else:
-                st.info("ジャンルデータがありません。")
-
-        st.subheader("🏆 作品別 累計読書文字数ランキング（上位20）")
-        work_ranking = (
-            df_filtered.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
-            .agg(
-                記録数=("文字数", "count"),
-                累計文字数=("文字数", "sum"),
-                最終読書日時=("日時", "max"),
-            )
-            .sort_values("累計文字数", ascending=False)
-            .head(20)
-            .reset_index(drop=True)
-        )
-        work_ranking.index += 1
-        st.dataframe(
-            work_ranking,
-            use_container_width=True,
-            column_config={
-                "累計文字数": st.column_config.NumberColumn(format="%d 字"),
-                "記録数": st.column_config.NumberColumn(format="%d 件"),
-            },
-        )
 
 
 # ------------------------------------------
