@@ -352,33 +352,28 @@ with tab_dash:
             min_d, max_d = this_month_start, today_jst
 
         # --- 前回選択した集計期間を URL クエリパラメータから復元 ---
-        if "dash_date_range" not in st.session_state:
+        if "dash_date_input" not in st.session_state:
             qp_mode = st.query_params.get("period", "")
             qp_start = st.query_params.get("start", "")
             qp_end = st.query_params.get("end", "")
 
             if qp_mode == "this_month":
-                st.session_state["dash_date_range"] = (this_month_start, today_jst)
+                s_val = max(min_d, this_month_start)
+                e_val = max(s_val, min(max_d, today_jst))
+                st.session_state["dash_date_input"] = (s_val, e_val)
             elif qp_mode == "last_month":
-                st.session_state["dash_date_range"] = (prev_month_start, prev_month_end)
+                s_val = max(min_d, prev_month_start)
+                e_val = max(s_val, min(max_d, prev_month_end))
+                st.session_state["dash_date_input"] = (s_val, e_val)
             elif qp_start and qp_end:
                 try:
-                    s_d = datetime.strptime(qp_start, "%Y-%m-%d").date()
-                    e_d = datetime.strptime(qp_end, "%Y-%m-%d").date()
-                    st.session_state["dash_date_range"] = (s_d, e_d)
+                    s_d = max(min_d, datetime.strptime(qp_start, "%Y-%m-%d").date())
+                    e_d = min(max_d, datetime.strptime(qp_end, "%Y-%m-%d").date())
+                    st.session_state["dash_date_input"] = (s_d, e_d) if s_d <= e_d else (min_d, max_d)
                 except ValueError:
-                    st.session_state["dash_date_range"] = (min_d, max_d)
+                    st.session_state["dash_date_input"] = (min_d, max_d)
             else:
-                st.session_state["dash_date_range"] = (min_d, max_d)
-
-        # 範囲外ガード（新しいデータが増減した際もエラーにしない）
-        cur_start, cur_end = st.session_state["dash_date_range"]
-        if cur_start < min_d:
-            cur_start = min_d
-        if cur_end > max_d:
-            cur_end = max_d
-        if cur_start > cur_end:
-            cur_start, cur_end = min_d, max_d
+                st.session_state["dash_date_input"] = (min_d, max_d)
 
         f_col1, f_col2 = st.columns([2, 2])
         with f_col1:
@@ -390,36 +385,46 @@ with tab_dash:
             )
         with f_col2:
             # クイック切り替えボタン（全期間 / 今月 / 先月）
+            def set_period(s_val, e_val, mode):
+                st.session_state["dash_date_input"] = (s_val, e_val)
+                st.query_params["period"] = mode
+                st.query_params.pop("start", None)
+                st.query_params.pop("end", None)
+
+            s_this = max(min_d, this_month_start)
+            e_this = max(s_this, min(max_d, today_jst))
+            s_last = max(min_d, prev_month_start)
+            e_last = max(s_last, min(max_d, prev_month_end))
+
             b_col1, b_col2, b_col3 = st.columns(3)
             with b_col1:
-                if st.button("全期間", use_container_width=True, key="btn_all"):
-                    st.session_state["dash_date_range"] = (min_d, max_d)
-                    st.query_params["period"] = "all"
-                    st.query_params.pop("start", None)
-                    st.query_params.pop("end", None)
-                    st.rerun()
+                st.button(
+                    "全期間",
+                    use_container_width=True,
+                    key="btn_all",
+                    on_click=set_period,
+                    args=(min_d, max_d, "all"),
+                )
             with b_col2:
-                if st.button("今月", use_container_width=True, key="btn_this_month"):
-                    s_val = max(min_d, this_month_start)
-                    e_val = max(s_val, min(max_d, today_jst))
-                    st.session_state["dash_date_range"] = (s_val, e_val)
-                    st.query_params["period"] = "this_month"
-                    st.query_params.pop("start", None)
-                    st.query_params.pop("end", None)
-                    st.rerun()
+                st.button(
+                    "今月",
+                    use_container_width=True,
+                    key="btn_this_month",
+                    on_click=set_period,
+                    args=(s_this, e_this, "this_month"),
+                )
             with b_col3:
-                if st.button("先月", use_container_width=True, key="btn_last_month"):
-                    s_val = max(min_d, prev_month_start)
-                    e_val = max(s_val, min(max_d, prev_month_end))
-                    st.session_state["dash_date_range"] = (s_val, e_val)
-                    st.query_params["period"] = "last_month"
-                    st.query_params.pop("start", None)
-                    st.query_params.pop("end", None)
-                    st.rerun()
+                st.button(
+                    "先月",
+                    use_container_width=True,
+                    key="btn_last_month",
+                    on_click=set_period,
+                    args=(s_last, e_last, "last_month"),
+                )
 
+            # key を直接 session_state と紐付けるため value は指定しない
             date_range = st.date_input(
                 "集計期間",
-                value=(cur_start, cur_end),
                 min_value=min_d,
                 max_value=max_d,
                 key="dash_date_input",
@@ -427,8 +432,12 @@ with tab_dash:
 
             # 手動でカレンダー変更した場合も記憶＆URL更新
             if isinstance(date_range, tuple) and len(date_range) == 2:
-                if date_range != (cur_start, cur_end):
-                    st.session_state["dash_date_range"] = date_range
+                cur_qp = st.query_params.get("period", "")
+                if cur_qp not in ("all", "this_month", "last_month") or date_range not in (
+                    (min_d, max_d),
+                    (s_this, e_this),
+                    (s_last, e_last),
+                ):
                     st.query_params["period"] = "custom"
                     st.query_params["start"] = date_range[0].strftime("%Y-%m-%d")
                     st.query_params["end"] = date_range[1].strftime("%Y-%m-%d")
