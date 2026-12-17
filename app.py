@@ -228,7 +228,6 @@ def extract_remembered_books(df_all: pd.DataFrame) -> dict[str, dict]:
                     "url": url_val,
                 }
             else:
-                # 既にある場合、URLやより大きい総ページ数・最新到達ページがあれば補完
                 if not books[w_title]["url"] and url_val:
                     books[w_title]["url"] = url_val
                 if m_total and total_p > 0:
@@ -452,6 +451,98 @@ with tab_dash:
         k3.metric("読了エピソード / 冊数", f"{total_records:,} 件")
         k4.metric("読んだ作品数", f"{unique_works:,} 作品")
 
+        st.divider()
+
+        chart_header_col1, chart_header_col2 = st.columns([3, 1])
+        with chart_header_col1:
+            st.subheader("📈 読書文字数の推移（媒体別）")
+        with chart_header_col2:
+            granularity = st.radio("集計単位", ["月別", "日別"], horizontal=True)
+
+        df_valid_time = df_filtered.dropna(subset=["日時"]).copy()
+        if not df_valid_time.empty:
+            group_col = "年月" if granularity == "月別" else "日付"
+            trend_df = (
+                df_valid_time.groupby([group_col, "媒体"], as_index=False)["文字数"]
+                .sum()
+                .sort_values(group_col)
+            )
+            fig_trend = px.bar(
+                trend_df,
+                x=group_col,
+                y="文字数",
+                color="媒体",
+                color_discrete_map=SITE_COLORS,
+                text_auto=".2s",
+                labels={group_col: granularity, "文字数": "文字数"},
+            )
+            fig_trend.update_layout(barmode="stack", hovermode="x unified", height=400)
+            st.plotly_chart(fig_trend, use_container_width=True)
+        else:
+            st.warning("有効な日時データがないため推移グラフを表示できません。")
+
+        g_col1, g_col2 = st.columns(2)
+        with g_col1:
+            st.subheader("🌐 媒体別 読書文字数割合")
+            site_summary = (
+                df_filtered.groupby("媒体", as_index=False)["文字数"]
+                .sum()
+                .sort_values("文字数", ascending=False)
+            )
+            fig_site = px.pie(
+                site_summary,
+                names="媒体",
+                values="文字数",
+                color="媒体",
+                color_discrete_map=SITE_COLORS,
+                hole=0.4,
+            )
+            fig_site.update_traces(textposition="inside", textinfo="percent+label")
+            st.plotly_chart(fig_site, use_container_width=True)
+
+        with g_col2:
+            st.subheader("🏷️ ジャンル / レーベル別 上位10")
+            genre_summary = (
+                df_filtered[df_filtered["ジャンル"] != "-"]
+                .groupby("ジャンル", as_index=False)["文字数"]
+                .sum()
+                .sort_values("文字数", ascending=False)
+                .head(10)
+            )
+            if not genre_summary.empty:
+                fig_genre = px.bar(
+                    genre_summary.sort_values("文字数", ascending=True),
+                    x="文字数",
+                    y="ジャンル",
+                    orientation="h",
+                    text_auto=".2s",
+                )
+                st.plotly_chart(fig_genre, use_container_width=True)
+            else:
+                st.info("ジャンルデータがありません。")
+
+        st.subheader("🏆 作品別 累計読書文字数ランキング（上位20）")
+        work_ranking = (
+            df_filtered.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
+            .agg(
+                記録数=("文字数", "count"),
+                累計文字数=("文字数", "sum"),
+                最終読書日時=("日時", "max"),
+            )
+            .sort_values("累計文字数", ascending=False)
+            .head(20)
+            .reset_index(drop=True)
+        )
+        work_ranking.index += 1
+        st.dataframe(
+            work_ranking,
+            use_container_width=True,
+            column_config={
+                "累計文字数": st.column_config.NumberColumn(format="%d 字"),
+                "記録数": st.column_config.NumberColumn(format="%d 件"),
+            },
+        )
+
 
 # ------------------------------------------
 # タブ2: 今日のログ（日次専用ビュー）
@@ -571,10 +662,8 @@ with tab_bw:
             "url": "",
         }
 
-    # 過去のCSV＋セッション内で取得した本の辞書を取得
     remembered_books = extract_remembered_books(df_all)
 
-    # 1. 記憶済みの本からワンクリック呼び出し
     if remembered_books:
         book_options = ["（新規URLから検索 / 手動入力）"] + list(remembered_books.keys())
         selected_book = st.selectbox(
@@ -588,7 +677,6 @@ with tab_bw:
                 st.session_state["bw_data"] = chosen.copy()
                 st.session_state["last_selected_saved_book"] = selected_book
                 st.session_state["bw_url_input"] = chosen.get("url", "")
-                # 前回途中まで読んでいた場合は、その次のページを開始ページに自動セット
                 last_end = int(chosen.get("lastEndPage", 0))
                 tot_p = max(1, int(chosen.get("pages", 250)))
                 if 0 < last_end < tot_p:
@@ -601,7 +689,6 @@ with tab_bw:
         else:
             st.session_state["last_selected_saved_book"] = None
 
-    # 2. 新規URL検索
     bw_url = st.text_input(
         "作品詳細ページ URL",
         key="bw_url_input",
@@ -623,7 +710,6 @@ with tab_bw:
                     st.session_state["last_bw_url"] = bw_url
                     st.session_state["bw_start_page"] = 1
                     st.session_state["bw_end_page"] = max(1, int(fetched["pages"] or 250))
-                    # 検索した時点で記憶リストにも自動保存
                     if fetched["workTitle"] and fetched["workTitle"] != "タイトル不明":
                         st.session_state["bw_remembered_books"][fetched["workTitle"]] = fetched.copy()
                 except Exception as e:
@@ -743,7 +829,6 @@ with tab_bw:
                 ok, msg = send_to_gas(gas_url_input, entry_payload)
             if ok:
                 st.success(f"{msg}（{clean_title} / {start_page}〜{end_page}P / {est_chars:,}字 / 日付: {in_date}）")
-                # 記憶リストを最新のページ数・進捗・換算値で更新
                 st.session_state["bw_remembered_books"][clean_title] = {
                     "workTitle": clean_title,
                     "author": in_author.strip() or "-",
