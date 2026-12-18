@@ -107,7 +107,11 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
 
     def parse_mixed_datetime(series: pd.Series) -> pd.Series:
         num = pd.to_numeric(series, errors="coerce")
-        dt_ms = pd.to_datetime(num, unit="ms", utc=True, errors="coerce").dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
+        dt_ms = (
+            pd.to_datetime(num, unit="ms", utc=True, errors="coerce")
+            .dt.tz_convert("Asia/Tokyo")
+            .dt.tz_localize(None)
+        )
         dt_str = pd.to_datetime(series.where(num.isna()), errors="coerce")
         return dt_ms.fillna(dt_str)
 
@@ -127,6 +131,19 @@ def normalize_dataframe(df_list: list[pd.DataFrame], deduplicate: bool = True) -
 
     df = df.sort_values(by="日時", ascending=False, na_position="last").reset_index(drop=True)
     return df
+
+
+def calc_streak(dates: set) -> int:
+    """今日または昨日を起点とした連続読書日数（ストリーク）を計算"""
+    if not dates:
+        return 0
+    today = datetime.now(JST).date()
+    check_date = today if today in dates else (today - timedelta(days=1))
+    streak = 0
+    while check_date in dates:
+        streak += 1
+        check_date -= timedelta(days=1)
+    return streak
 
 
 # ==========================================
@@ -454,11 +471,22 @@ with tab_dash:
         unique_works = df_filtered["作品名"].nunique()
         bunko_equiv = total_chars / 100000
 
+        # 読書ペース指標（読んだ日数ベースの平均＆現在の連続読書日数）
+        active_dates = set(df_filtered["日付"].dropna().unique())
+        active_days_count = len(active_dates)
+        avg_chars_per_active_day = int(total_chars / active_days_count) if active_days_count > 0 else 0
+        streak_days = calc_streak(set(df_all["日付"].dropna().unique()))
+
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("累計読書文字数", f"{total_chars:,} 字")
         k2.metric("文庫本換算（10万字/冊）", f"約 {bunko_equiv:.1f} 冊分")
         k3.metric("読了エピソード / 冊数", f"{total_records:,} 件")
         k4.metric("読んだ作品数", f"{unique_works:,} 作品")
+
+        p1, p2, p3 = st.columns(3)
+        p1.metric("読んだ日数", f"{active_days_count:,} 日")
+        p2.metric("1日平均（読んだ日ベース）", f"{avg_chars_per_active_day:,} 字 / 日")
+        p3.metric("現在の連続読書日数", f"{streak_days:,} 日連続")
 
         st.divider()
 
@@ -530,27 +558,130 @@ with tab_dash:
             else:
                 st.info("ジャンルデータがありません。")
 
-        st.subheader("🏆 作品別 累計読書文字数ランキング（上位20）")
-        work_ranking = (
-            df_filtered.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
-            .agg(
-                記録数=("文字数", "count"),
-                累計文字数=("文字数", "sum"),
-                最終読書日時=("日時", "max"),
+        # ==========================================
+        # 追加要素：詳細ランキング＆日別クロス集計表
+        # ==========================================
+        st.divider()
+        st.subheader("📑 詳細ランキング・日別クロス集計")
+
+        r_col1, r_col2 = st.columns([2, 1])
+        with r_col1:
+            rank_site_filter = st.radio(
+                "ランキング対象の媒体",
+                options=["すべて"] + selected_sites,
+                horizontal=True,
+                key="rank_site_radio",
             )
-            .sort_values("累計文字数", ascending=False)
-            .head(20)
-            .reset_index(drop=True)
+        with r_col2:
+            top_n = st.slider("表示件数（上位）", min_value=5, max_value=50, value=15, step=5)
+
+        if rank_site_filter == "すべて":
+            df_rank = df_filtered
+        else:
+            df_rank = df_filtered[df_filtered["媒体"] == rank_site_filter]
+
+        rtab_work, rtab_author, rtab_genre, rtab_daily = st.tabs(
+            ["📖 作品別", "✍️ 作者別", "🏷️ ジャンル別", "📅 日別×媒体別表"]
         )
-        work_ranking.index += 1
-        st.dataframe(
-            work_ranking,
-            use_container_width=True,
-            column_config={
-                "累計文字数": st.column_config.NumberColumn(format="%d 字"),
-                "記録数": st.column_config.NumberColumn(format="%d 件"),
-            },
-        )
+
+        # 1. 作品別ランキング
+        with rtab_work:
+            work_ranking = (
+                df_rank.groupby(["媒体", "作品名", "作者名", "ジャンル"], as_index=False)
+                .agg(
+                    記録数=("文字数", "count"),
+                    累計文字数=("文字数", "sum"),
+                    最終読書日時=("日時", "max"),
+                )
+                .sort_values("累計文字数", ascending=False)
+                .head(top_n)
+                .reset_index(drop=True)
+            )
+            work_ranking.index += 1
+            st.dataframe(
+                work_ranking,
+                use_container_width=True,
+                column_config={
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                },
+            )
+
+        # 2. 作者別ランキング
+        with rtab_author:
+            author_ranking = (
+                df_rank[df_rank["作者名"] != "-"]
+                .groupby(["媒体", "作者名"], as_index=False)
+                .agg(
+                    作品数=("作品名", "nunique"),
+                    記録数=("文字数", "count"),
+                    累計文字数=("文字数", "sum"),
+                    最終読書日時=("日時", "max"),
+                )
+                .sort_values("累計文字数", ascending=False)
+                .head(top_n)
+                .reset_index(drop=True)
+            )
+            author_ranking.index += 1
+            st.dataframe(
+                author_ranking,
+                use_container_width=True,
+                column_config={
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
+                    "作品数": st.column_config.NumberColumn(format="%d 作品"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                },
+            )
+
+        # 3. ジャンル別ランキング
+        with rtab_genre:
+            genre_ranking = (
+                df_rank[df_rank["ジャンル"] != "-"]
+                .groupby(["媒体", "ジャンル"], as_index=False)
+                .agg(
+                    作品数=("作品名", "nunique"),
+                    記録数=("文字数", "count"),
+                    累計文字数=("文字数", "sum"),
+                )
+                .sort_values("累計文字数", ascending=False)
+                .head(top_n)
+                .reset_index(drop=True)
+            )
+            genre_ranking.index += 1
+            st.dataframe(
+                genre_ranking,
+                use_container_width=True,
+                column_config={
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
+                    "作品数": st.column_config.NumberColumn(format="%d 作品"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                },
+            )
+
+        # 4. 日別×媒体別クロス集計表（スプレッドシート風）
+        with rtab_daily:
+            if not df_valid_time.empty:
+                pivot_df = pd.pivot_table(
+                    df_valid_time,
+                    index="日付",
+                    columns="媒体",
+                    values="文字数",
+                    aggfunc="sum",
+                    fill_value=0,
+                ).sort_index(ascending=False)
+                pivot_df["合計"] = pivot_df.sum(axis=1)
+
+                # 合計行を先頭ではなく別メトリクスまたは下部表示で整理
+                st.caption(
+                    f"表示期間 合計: {int(pivot_df['合計'].sum()):,} 字（全 {len(pivot_df)} 日分）"
+                )
+                st.dataframe(
+                    pivot_df.style.format("{:,}"),
+                    use_container_width=True,
+                    height=450,
+                )
+            else:
+                st.info("有効な日時データがありません。")
 
 
 # ------------------------------------------
