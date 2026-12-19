@@ -1034,7 +1034,7 @@ with tab_logs:
             use_container_width=True,
             height=500,
             column_config={
-                "読書日時": st.column_config.TextColumn(width="medium"),
+                "読書日時": st.column_config.TextColumn(width=150),
                 "媒体": st.column_config.TextColumn(width="small"),
                 "文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
                 "作品名": st.column_config.TextColumn(width="medium"),
