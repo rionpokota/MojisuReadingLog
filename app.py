@@ -598,12 +598,17 @@ with tab_dash:
                 .reset_index(drop=True)
             )
             work_ranking.index += 1
+            work_ranking = work_ranking[["媒体", "累計文字数", "記録数", "作品名", "作者名", "ジャンル", "最終読書日時"]]
             st.dataframe(
                 work_ranking,
                 use_container_width=True,
                 column_config={
-                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
-                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                    "媒体": st.column_config.TextColumn(width="small"),
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件", width="small"),
+                    "作品名": st.column_config.TextColumn(width="medium"),
+                    "作者名": st.column_config.TextColumn(width="small"),
+                    "ジャンル": st.column_config.TextColumn(width="small"),
                 },
             )
 
@@ -623,13 +628,16 @@ with tab_dash:
                 .reset_index(drop=True)
             )
             author_ranking.index += 1
+            author_ranking = author_ranking[["媒体", "累計文字数", "作品数", "記録数", "作者名", "最終読書日時"]]
             st.dataframe(
                 author_ranking,
                 use_container_width=True,
                 column_config={
-                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
-                    "作品数": st.column_config.NumberColumn(format="%d 作品"),
-                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                    "媒体": st.column_config.TextColumn(width="small"),
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                    "作品数": st.column_config.NumberColumn(format="%d 作品", width="small"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件", width="small"),
+                    "作者名": st.column_config.TextColumn(width="medium"),
                 },
             )
 
@@ -648,13 +656,16 @@ with tab_dash:
                 .reset_index(drop=True)
             )
             genre_ranking.index += 1
+            genre_ranking = genre_ranking[["媒体", "累計文字数", "作品数", "記録数", "ジャンル"]]
             st.dataframe(
                 genre_ranking,
                 use_container_width=True,
                 column_config={
-                    "累計文字数": st.column_config.NumberColumn(format="%d 字"),
-                    "作品数": st.column_config.NumberColumn(format="%d 作品"),
-                    "記録数": st.column_config.NumberColumn(format="%d 件"),
+                    "媒体": st.column_config.TextColumn(width="small"),
+                    "累計文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                    "作品数": st.column_config.NumberColumn(format="%d 作品", width="small"),
+                    "記録数": st.column_config.NumberColumn(format="%d 件", width="small"),
+                    "ジャンル": st.column_config.TextColumn(width="medium"),
                 },
             )
 
@@ -671,7 +682,6 @@ with tab_dash:
                 ).sort_index(ascending=False)
                 pivot_df["合計"] = pivot_df.sum(axis=1)
 
-                # 合計行を先頭ではなく別メトリクスまたは下部表示で整理
                 st.caption(
                     f"表示期間 合計: {int(pivot_df['合計'].sum()):,} 字（全 {len(pivot_df)} 日分）"
                 )
@@ -755,26 +765,35 @@ with tab_today:
                     .reset_index(drop=True)
                 )
                 day_works_df.index += 1
+                day_works_df = day_works_df[["媒体", "合計文字数", "件数", "作品名"]]
                 st.dataframe(
                     day_works_df,
                     use_container_width=True,
                     height=280,
                     column_config={
-                        "合計文字数": st.column_config.NumberColumn(format="%d 字"),
-                        "件数": st.column_config.NumberColumn(format="%d 件"),
+                        "媒体": st.column_config.TextColumn(width="small"),
+                        "合計文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                        "件数": st.column_config.NumberColumn(format="%d 件", width="small"),
+                        "作品名": st.column_config.TextColumn(width="medium"),
                     },
                 )
 
             st.markdown("#### 🕒 タイムライン履歴（新しい順）")
             df_day["時刻"] = df_day["日時"].dt.strftime("%H:%M").fillna("-")
-            day_cols = ["時刻", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL"]
+            day_cols = ["時刻", "媒体", "文字数", "作品名", "タイトル", "作者名", "ジャンル", "URL"]
             st.dataframe(
                 df_day[day_cols],
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "文字数": st.column_config.NumberColumn(format="%d 字"),
-                    "URL": st.column_config.LinkColumn("URL"),
+                    "時刻": st.column_config.TextColumn(width="small"),
+                    "媒体": st.column_config.TextColumn(width="small"),
+                    "文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                    "作品名": st.column_config.TextColumn(width="medium"),
+                    "タイトル": st.column_config.TextColumn(width="medium"),
+                    "作者名": st.column_config.TextColumn(width="small"),
+                    "ジャンル": st.column_config.TextColumn(width="small"),
+                    "URL": st.column_config.LinkColumn("URL", width="small"),
                 },
             )
 
@@ -1009,14 +1028,20 @@ with tab_logs:
         st.caption(f"該当件数: {len(df_search):,} 件 / 合計: {int(df_search['文字数'].sum()):,} 字")
 
         df_search["読書日時"] = df_search["日時"].dt.strftime("%Y/%m/%d %H:%M").fillna("-")
-        display_cols = ["読書日時", "媒体", "作品名", "作者名", "ジャンル", "タイトル", "文字数", "URL"]
+        display_cols = ["読書日時", "媒体", "文字数", "作品名", "タイトル", "作者名", "ジャンル", "URL"]
         st.dataframe(
             df_search[display_cols],
             use_container_width=True,
             height=500,
             column_config={
-                "文字数": st.column_config.NumberColumn(format="%d 字"),
-                "URL": st.column_config.LinkColumn("URL"),
+                "読書日時": st.column_config.TextColumn(width="small"),
+                "媒体": st.column_config.TextColumn(width="small"),
+                "文字数": st.column_config.NumberColumn(format="%d 字", width="small"),
+                "作品名": st.column_config.TextColumn(width="medium"),
+                "タイトル": st.column_config.TextColumn(width="medium"),
+                "作者名": st.column_config.TextColumn(width="small"),
+                "ジャンル": st.column_config.TextColumn(width="small"),
+                "URL": st.column_config.LinkColumn("URL", width="small"),
             },
         )
 
